@@ -78,10 +78,14 @@
       apikey: cfg.SUPABASE_ANON_KEY,
       Authorization: 'Bearer ' + cfg.SUPABASE_ANON_KEY
     };
-    const url = cfg.SUPABASE_URL +
-      '/rest/v1/products?select=id,name,unit,base_price,min_qty,note,sort,' +
+    const catalogUrl = (extra) => cfg.SUPABASE_URL +
+      '/rest/v1/products?select=id,name,unit,base_price,min_qty,note,sort,' + extra +
       'product_flavors(name,price_override,sort),product_addons(name,price,sort,flavor)' +
       '&active=is.true&order=sort';
+    // pickup_days comes with db/migrations/0030. Until that runs, PostgREST answers 400
+    // for the unknown column — then load the catalog without it (every day allowed).
+    const catalogReq = fetch(catalogUrl('pickup_days,'), { headers })
+      .then((res) => (res.status === 400 ? fetch(catalogUrl(''), { headers }) : res));
     const closuresUrl = cfg.SUPABASE_URL +
       '/rest/v1/store_closures?select=starts_on,ends_on&ends_on=gte.' + hawaiiToday() +
       '&order=starts_on';
@@ -90,7 +94,7 @@
     const closuresReq = fetch(closuresUrl, { headers })
       .then((res) => (res.ok ? res.json() : []))
       .catch(() => []);
-    Promise.all([fetch(url, { headers }), closuresReq])
+    Promise.all([catalogReq, closuresReq])
       .then(([res, closureData]) => {
         if (!res.ok) throw new Error('HTTP ' + res.status);
         closures = Array.isArray(closureData) ? closureData : [];
@@ -121,15 +125,85 @@
       .slice()
       .sort((a, b) => (a.sort || 0) - (b.sort || 0))
       .map((a) => ({ name: a.name, price: Number(a.price), flavor: a.flavor || null }));
+    // Weekdays it can be picked up (0 = Sunday … 6 = Saturday); null = any day.
+    const days = Array.isArray(raw.pickup_days)
+      ? raw.pickup_days.map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+      : [];
     return {
       id: raw.id,
       name: raw.name,
       note: raw.note || '',
       basePrice: Number(raw.base_price),
       minQty: Math.max(1, parseInt(raw.min_qty, 10) || 1),
+      pickupDays: days.length ? days : null,
       flavors,
       addons
     };
+  }
+
+  /* ---------- pickup weekdays ---------- */
+
+  const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+  // [0, 3] -> "Wednesdays and Sundays" (Monday-first, like the calendar).
+  function daysText(days) {
+    const names = days.slice()
+      .sort((a, b) => ((a + 6) % 7) - ((b + 6) % 7))
+      .map((d) => DAY_NAMES[d] + 's');
+    if (names.length <= 1) return names.join('');
+    return names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1];
+  }
+
+  function weekdayOf(iso) {
+    return new Date(iso + 'T00:00:00Z').getUTCDay();
+  }
+
+  // Products in the order that can only be picked up on some weekdays.
+  function restrictedProducts() {
+    const seen = new Map();
+    rowList().forEach((row) => {
+      const p = productById(rowProduct(row).value);
+      if (p && p.pickupDays && !seen.has(p.id)) seen.set(p.id, p);
+    });
+    return Array.from(seen.values());
+  }
+
+  // Weekdays every product in the order allows (null = no limit). Read by datepicker.js.
+  function allowedDays() {
+    let allowed = null;
+    restrictedProducts().forEach((p) => {
+      allowed = allowed ? allowed.filter((d) => p.pickupDays.indexOf(d) !== -1) : p.pickupDays.slice();
+    });
+    return allowed;
+  }
+
+  // The first product in the order that can't be picked up on `iso`, or null.
+  function productBlockingDate(iso) {
+    if (!iso) return null;
+    const dow = weekdayOf(iso);
+    return restrictedProducts().find((p) => p.pickupDays.indexOf(dow) === -1) || null;
+  }
+
+  function dayMessage(p) {
+    return p.name + ' is available for pickup on ' + daysText(p.pickupDays) +
+      ' only. Please pick one of those days.';
+  }
+  const DAY_MSG_RE = / is available for pickup on .+ only\. Please pick one of those days\.$/;
+
+  window.XOXOOrderDays = { allowed: allowedDays };
+
+  // After the products change: flag an already chosen date that no longer fits.
+  function checkChosenDate() {
+    const errorEl = document.getElementById('oform-date-error');
+    const p = productBlockingDate(els.date.value);
+    if (p) {
+      fieldError(els.dateBtn, errorEl, dayMessage(p));
+    } else if (!errorEl.hidden && DAY_MSG_RE.test(errorEl.textContent)) {
+      // only our own weekday message — leave "too soon" / "we are away" alone
+      errorEl.hidden = true;
+      errorEl.textContent = '';
+      els.dateBtn.removeAttribute('aria-invalid');
+    }
   }
 
   /* ---------- view switches ---------- */
@@ -226,6 +300,7 @@
       row.remove();
       syncRowChrome();
       updateSummary();
+      checkChosenDate();
     });
 
     els.rows.appendChild(frag);
@@ -282,8 +357,10 @@
 
     const note = row.querySelector('.oform-row__note');
     if (note) {
-      note.textContent = p.note;
-      note.hidden = !p.note;
+      const text = [p.note, p.pickupDays ? 'Pickup on ' + daysText(p.pickupDays) + ' only.' : '']
+        .filter(Boolean).join(' · ');
+      note.textContent = text;
+      note.hidden = !text;
     }
 
     // Minimums are counted over the whole order (see validate), so only the first
@@ -294,6 +371,7 @@
 
     renderRowAddons(row, p);
     refreshRowPrice(row);
+    checkChosenDate();
   }
 
   function hasOtherRowFor(row, p) {
@@ -568,6 +646,9 @@
     } else if (closureOn(payload.needed_date)) {
       mark(fieldError(els.dateBtn, document.getElementById('oform-date-error'),
         closedDateMessage(closureOn(payload.needed_date))));
+    } else if (productBlockingDate(payload.needed_date)) {
+      mark(fieldError(els.dateBtn, document.getElementById('oform-date-error'),
+        dayMessage(productBlockingDate(payload.needed_date))));
     }
 
     if (!payload.customer_name) {
@@ -660,6 +741,14 @@
       case 'SOLD_OUT':
         handleSoldOut(body.hint);
         break;
+      case 'DAY_UNAVAILABLE': {
+        // The pickup days were changed after this page loaded (db trigger, hint = product id).
+        const p = productById(body.hint);
+        focusError(fieldError(els.dateBtn, document.getElementById('oform-date-error'),
+          p && p.pickupDays ? dayMessage(p)
+            : 'One of these desserts is not available on that day. Please reload the page and pick another date.'));
+        break;
+      }
       case 'UNKNOWN_PRODUCT':
       case 'FLAVOR_REQUIRED':
       case 'BAD_FLAVOR':

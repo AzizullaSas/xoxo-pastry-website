@@ -78,6 +78,19 @@ Migrations are applied to the live Supabase project via the **Supabase MCP serve
 - Admin rights added by 0027 (all via `is_admin()` RLS): full CRUD on menu tables (a section with cards can't be deleted — FK restrict), insert/update on `products` (column grants exclude `sold_out`; no delete — retire with `active = false`; new ids must match `products_id_slug`), insert/update/delete on `product_flavors`, upload to the public Storage bucket **`menu-photos`** (photos are resized to 1000 px JPEG in the browser; `menu_items.image_url` must be `images/...` or that bucket's public URL — check constraint).
 - admin.html's CSP `img-src` allows `blob:` (photo preview) and the Supabase origin (bucket photos).
 
+## Pickup weekdays (0030 — APPLIED and site code pushed 15.12.2026)
+
+Applied by the owner pressing Run in the dashboard SQL editor, after a dry run (the script ended in a forced `raise exception`, so the one implicit transaction rolled back): Monday Mochi → `DAY_UNAVAILABLE`, Wednesday Mochi + Christmas Box → ok. Counts before = after: 123 orders, 231 order_items, 22 products; 6 products have `{0,3}`; anon reads `pickup_days` (HTTP 200). The dry run used up order number 263 from the sequence (sequences don't roll back) — the next real order is #264, #263 never existed.
+
+Owner's request: **Mochi Cheesecake only for a Wednesday or Sunday pickup** (it is made for the Windward Mall farmers' market; other days it may not be ready). [db/migrations/0030_pickup_days.sql](db/migrations/0030_pickup_days.sql):
+
+- `products.pickup_days smallint[]` — Postgres weekday numbers (0 = Sunday … 6 = Saturday), `NULL` = any day. The six `mochi-cheesecake-*` products get `{0,3}`. Admins can write the column (column grant), anon reads it.
+- `order_items_check_pickup_day` — BEFORE INSERT trigger on `order_items` (next to the Sold-out one): reads `orders.needed_date`, raises **`DAY_UNAVAILABLE`** (hint = product id) → the whole `place_order` rolls back. `place_order` itself is not changed.
+- [js/order-form.js](js/order-form.js): the row note says "Pickup on Wednesdays and Sundays only."; `validate()` blocks other days; `handleRpcError` maps `DAY_UNAVAILABLE`; `window.XOXOOrderDays.allowed()` tells [js/datepicker.js](js/datepicker.js) which weekdays to leave open (only Wed/Sun while a Mochi is in the order). Until 0030 runs, the catalog request with `pickup_days` gets HTTP 400 and the form reloads it without the column (every day open) — so the code can ship before or after the SQL.
+- [js/admin-menu.js](js/admin-menu.js): "Pickup days" checkboxes in *Edit order form option* (all ticked = any day), a "Pickup: Wed, Sun" tag in the list; a **new option created from a card copies the days of the other products in that section** (a new Mochi flavor card is Wed/Sun automatically). Hidden until 0030 runs.
+- Tested 15.12: SQL on local Postgres (PGlite) — Mochi refused Mon/Tue/Thu/Fri/Sat, accepted Wed/Sun, other products any day, bad arrays refused, file re-runnable; the form in headless Chrome against the live catalog (with and without the column mocked; every `place_order` intercepted, no real order).
+- The iPhone app (not released) doesn't know `pickup_days` yet: the server would refuse a Mochi on a wrong day, the app would show a generic error. Add it there before release.
+
 ## Menu images / photo pipeline (Python)
 
 Two distinct, manually-run pipelines using Pillow (and `rembg` for cutouts). They are not part of any automated build.

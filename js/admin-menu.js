@@ -40,7 +40,8 @@
     sections: [],   // [{ id, title, subtitle, sort, visible, items: [...] }]
     products: [],   // [{ id, name, unit, base_price, min_qty, note, sort, active, sold_out, flavors: [...] }]
     loaded: false,
-    busy: false
+    busy: false,
+    hasDays: false  // products.pickup_days exists (db/migrations/0030 applied)
   };
 
   /* ---------- shared helpers ---------- */
@@ -185,10 +186,17 @@
 
   /* ---------- data ---------- */
 
+  var PRODUCT_COLS = 'id,name,unit,base_price,min_qty,note,sort,active,sold_out,product_flavors(name,price_override,sort,sold_out)';
+
   function fetchProducts() {
-    return run(sb().from('products')
-      .select('id,name,unit,base_price,min_qty,note,sort,active,sold_out,product_flavors(name,price_override,sort,sold_out)')
-      .order('sort', { ascending: true }))
+    // products.pickup_days comes with db/migrations/0030; before it runs, load without it
+    // (the weekday checkboxes then stay hidden).
+    return run(sb().from('products').select(PRODUCT_COLS + ',pickup_days').order('sort', { ascending: true }))
+      .then(function (res) { state.hasDays = true; return res; }, function (err) {
+        if (!/pickup_days/.test(String(err && err.message))) { throw err; }
+        state.hasDays = false;
+        return run(sb().from('products').select(PRODUCT_COLS).order('sort', { ascending: true }));
+      })
       .then(function (res) {
         state.products = (res.data || []).map(function (p) {
           p.flavors = (p.product_flavors || []).slice().sort(bySort);
@@ -388,6 +396,33 @@
     saveOrder('menu_items', section.items).catch(function (err) { toast(err.message); reload(); });
   }
 
+  /* ---------- pickup weekdays (products.pickup_days, 0 = Sunday … 6 = Saturday) ---------- */
+
+  var WEEKDAYS = [[1, 'Mon'], [2, 'Tue'], [3, 'Wed'], [4, 'Thu'], [5, 'Fri'], [6, 'Sat'], [0, 'Sun']];
+
+  // The product's weekdays, or null when it can be picked up any day.
+  function pickupDaysOf(p) {
+    return p && Array.isArray(p.pickup_days) && p.pickup_days.length ? p.pickup_days : null;
+  }
+
+  function shortDays(days) {
+    return WEEKDAYS.filter(function (w) { return days.indexOf(w[0]) !== -1; })
+      .map(function (w) { return w[1]; }).join(', ');
+  }
+
+  // A new option in a section takes the weekdays its neighbours already have (a new
+  // Mochi Cheesecake flavor is Wednesday / Sunday too); null when none of them has any.
+  function sectionPickupDays(section) {
+    var found = null;
+    section.items.forEach(function (it) {
+      it.sells.forEach(function (l) {
+        var d = pickupDaysOf(productById(l.p));
+        if (d && !found) { found = d.slice(); }
+      });
+    });
+    return found;
+  }
+
   /* ---------- rendering: order-form products ---------- */
 
   function renderProducts() {
@@ -404,6 +439,7 @@
       var hi = Math.max.apply(null, prices);
       meta.appendChild(el('span', 'm-item__price', lo === hi ? money(lo) : money(lo) + '–' + money(hi)));
       if (p.min_qty > 1) { meta.appendChild(el('span', 'm-tag', 'min ' + p.min_qty)); }
+      if (pickupDaysOf(p)) { meta.appendChild(el('span', 'm-tag', 'Pickup: ' + shortDays(pickupDaysOf(p)))); }
       if (p.flavors.length) {
         var out = p.flavors.filter(function (f) { return f.sold_out; }).length;
         meta.appendChild(el('span', 'm-tag', p.flavors.length + ' flavors' + (out ? ' · ' + out + ' sold out' : '')));
@@ -892,10 +928,13 @@
       var a = name.toLowerCase();
       var b = section.title.toLowerCase();
       var label = (a.indexOf(b) !== -1 || b.indexOf(a) !== -1) ? name : section.title + ' · ' + name;
-      return run(sb().from('products').insert({
+      var newRow = {
         id: id, name: label.slice(0, 120), unit: minQty > 1 ? 'piece' : 'item', base_price: price,
         min_qty: minQty, note: null, sort: sortP, active: true
-      }).select('id')).then(function () { return { p: id }; });
+      };
+      var days = state.hasDays ? sectionPickupDays(section) : null;
+      if (days) { newRow.pickup_days = days; }
+      return run(sb().from('products').insert(newRow).select('id')).then(function () { return { p: id }; });
     }
     return Promise.resolve(null);
   }
@@ -925,6 +964,18 @@
         'Used when there are no flavors, or for a flavor with an empty price.');
       f.min = field(body, 'Minimum per order', numberInput(p ? p.min_qty : 1, 1, '1'));
       f.active = checkbox(body, 'Offered in the order form', p ? p.active : true);
+      if (state.hasDays) {
+        var dfs = el('fieldset', 'm-sells');
+        dfs.appendChild(el('legend', null, 'Pickup days'));
+        dfs.appendChild(el('p', 'm-field-hint', 'Customers can choose only these days for it. All ticked = any day.'));
+        var cur = pickupDaysOf(p);
+        var dayRow = el('div', 'm-days');
+        dfs.appendChild(dayRow);
+        f.days = WEEKDAYS.map(function (w) {
+          return { day: w[0], cb: checkbox(dayRow, ' ' + w[1], !cur || cur.indexOf(w[0]) !== -1) };
+        });
+        body.appendChild(dfs);
+      }
       if (p && p.sold_out) {
         body.appendChild(el('p', 'm-field-hint', 'Now sold out — switch “Sold out” off on its menu card to bring it back.'));
       }
@@ -964,6 +1015,12 @@
       var base;
       try { base = parsePrice(f.price, 'Price'); } catch (e) { dialogMsg.textContent = e.message; f.price.focus(); return; }
       var min = Math.max(1, parseInt(f.min.value, 10) || 1);
+      var pickDays = null;
+      if (f.days) {
+        pickDays = f.days.filter(function (d) { return d.cb.checked; }).map(function (d) { return d.day; });
+        if (!pickDays.length) { dialogMsg.textContent = 'Tick at least one pickup day.'; f.days[0].cb.focus(); return; }
+        if (pickDays.length === 7) { pickDays = null; }
+      }
 
       var live = rows.filter(function (r) { return !r.removed; });
       var seen = {};
@@ -988,6 +1045,7 @@
       dialogMsg.textContent = '';
       var id = p ? p.id : (slugify(name) || 'item') + '-' + randomTag();
       var prodRow = { name: name, note: trimOrNull(f.note.value), base_price: base, min_qty: min, active: f.active.checked };
+      if (f.days) { prodRow.pickup_days = pickDays; }
       var first;
       if (p) {
         first = run(sb().from('products').update(prodRow).eq('id', p.id).select('id'));

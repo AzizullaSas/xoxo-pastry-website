@@ -926,6 +926,7 @@
   color: var(--ink-brown-soft);
 }
 .m-sells .check { min-height: 36px; font-weight: 500; }
+.m-days { display: flex; flex-wrap: wrap; gap: 0 1rem; }
 .m-sells__prod { border-top: 1px solid rgba(224, 201, 163, 0.5); padding: 0.15rem 0; }
 .m-sells__prod summary {
   min-height: 40px;

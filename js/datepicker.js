@@ -49,6 +49,28 @@
   function ymOf(ms) { var d = new Date(ms); return d.getUTCFullYear() * 12 + d.getUTCMonth(); }
   function clampTime(t) { return t < minTime ? minTime : (t > maxTime ? maxTime : t); }
 
+  // Some desserts are picked up only on certain weekdays (products.pickup_days, e.g.
+  // Mochi Cheesecake: Wednesday and Sunday). order-form.js says which weekdays every
+  // product in the order allows; null = any day.
+  function allowedDays() {
+    var src = window.XOXOOrderDays;
+    var days = src && typeof src.allowed === 'function' ? src.allowed() : null;
+    return Array.isArray(days) ? days : null;
+  }
+  function dayOpen(ms, days) {
+    if (ms < minTime || ms > maxTime) { return false; }
+    return !days || days.indexOf(new Date(ms).getUTCDay()) !== -1;
+  }
+  // From t, step by `dir` days to the nearest open day (at most a week); t if none.
+  function nearestOpen(t, dir) {
+    var days = allowedDays();
+    for (var i = 0; i < 7; i++) {
+      var c = clampTime(t + i * dir * DAY);
+      if (dayOpen(c, days)) { return c; }
+    }
+    return clampTime(t);
+  }
+
   function el(tag, cls, txt) {
     var n = document.createElement(tag);
     if (cls) { n.className = cls; }
@@ -91,6 +113,7 @@
     var firstDow = new Date(utc(viewY, viewM, 1)).getUTCDay(); // 0=Sun
     var lead = (firstDow + 6) % 7;
     var daysInMonth = new Date(utc(viewY, viewM + 1, 0)).getUTCDate();
+    var days = allowedDays();
     var i;
     for (i = 0; i < lead; i++) { grid.appendChild(el('span', 'oform__cal-pad')); }
     for (var day = 1; day <= daysInMonth; day++) {
@@ -98,7 +121,7 @@
       var b = el('button', 'oform__cal-day', String(day));
       b.type = 'button';
       b.setAttribute('role', 'gridcell');
-      if (ms < minTime || ms > maxTime) {
+      if (!dayOpen(ms, days)) {
         b.disabled = true;
       } else {
         b.dataset.ms = String(ms);
@@ -118,8 +141,8 @@
     if (node) { node.focus(); }
   }
 
-  function setActive(t) {
-    activeTime = clampTime(t);
+  function setActive(t, dir) {
+    activeTime = nearestOpen(t, dir || 1);
     var d = new Date(activeTime);
     viewY = d.getUTCFullYear();
     viewM = d.getUTCMonth();
@@ -139,15 +162,15 @@
   function onGridKey(e) {
     var k = e.key;
     var dow = (new Date(activeTime).getUTCDay() + 6) % 7; // Mon=0
-    if (k === 'ArrowLeft') { e.preventDefault(); setActive(activeTime - DAY); }
-    else if (k === 'ArrowRight') { e.preventDefault(); setActive(activeTime + DAY); }
-    else if (k === 'ArrowUp') { e.preventDefault(); setActive(activeTime - 7 * DAY); }
-    else if (k === 'ArrowDown') { e.preventDefault(); setActive(activeTime + 7 * DAY); }
-    else if (k === 'Home') { e.preventDefault(); setActive(activeTime - dow * DAY); }
-    else if (k === 'End') { e.preventDefault(); setActive(activeTime + (6 - dow) * DAY); }
+    if (k === 'ArrowLeft') { e.preventDefault(); setActive(activeTime - DAY, -1); }
+    else if (k === 'ArrowRight') { e.preventDefault(); setActive(activeTime + DAY, 1); }
+    else if (k === 'ArrowUp') { e.preventDefault(); setActive(activeTime - 7 * DAY, -1); }
+    else if (k === 'ArrowDown') { e.preventDefault(); setActive(activeTime + 7 * DAY, 1); }
+    else if (k === 'Home') { e.preventDefault(); setActive(activeTime - dow * DAY, 1); }
+    else if (k === 'End') { e.preventDefault(); setActive(activeTime + (6 - dow) * DAY, -1); }
     else if (k === 'PageUp') { e.preventDefault(); shiftMonth(-1); }
     else if (k === 'PageDown') { e.preventDefault(); shiftMonth(1); }
-    else if (k === 'Enter' || k === ' ') { e.preventDefault(); choose(activeTime); }
+    else if ((k === 'Enter' || k === ' ') && dayOpen(activeTime, allowedDays())) { e.preventDefault(); choose(activeTime); }
   }
 
   function choose(ms) {
@@ -163,8 +186,8 @@
   function open() {
     if (isOpen) { return; }
     computeBounds();
-    if (selTime != null) { setView(selTime); activeTime = selTime; }
-    else { setView(minTime); activeTime = minTime; }
+    activeTime = nearestOpen(selTime != null ? selTime : minTime, 1);
+    setView(selTime != null && dayOpen(selTime, allowedDays()) ? selTime : activeTime);
     cal.hidden = false;
     isOpen = true;
     btn.setAttribute('aria-expanded', 'true');
